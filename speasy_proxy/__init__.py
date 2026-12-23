@@ -16,7 +16,8 @@ from .api.v1 import api_router as v1_api_router
 from .frontend import frontend_router
 from .frontend.home import CROSS_ORIGIN_ISOLATION
 import logging
-from .backend.inventory_updater import InventoryManager, serialize_inventories, update_inventories
+from .backend.inventory_updater import InventoryManager, load_handed_over_inventories, preload_inventories, \
+    update_inventories
 from .backend.cache_scrubber import periodic_scrub_loop, scrub_state_path
 from .backend.shared_inventory_store import SharedInventoryStore
 from .backend.request_logging import RequestLoggingMiddleware
@@ -29,7 +30,7 @@ log = logging.getLogger(__name__)
 
 log.info("Updating inventories at import time (runs once with --preload)...")
 update_inventories()
-_serialized_inventories = serialize_inventories()
+_preloaded_inventories = preload_inventories()
 log.info("Inventories updated.")
 
 
@@ -125,7 +126,7 @@ async def lifespan(app: FastAPI):
     log.info("Starting up speasy-proxy...")
     mgr = InventoryManager(update_interval_seconds=config.inventory_update_interval.get())
     app.state.inventory_manager = mgr
-    mgr.build_inventories(_serialized_inventories)
+    mgr.build_inventories(_preloaded_inventories)
     task = asyncio.create_task(mgr.periodic_update_loop())
     scrub_task = asyncio.create_task(periodic_scrub_loop(
         interval_seconds=config.cache_scrub_interval.get(),
@@ -139,8 +140,24 @@ async def lifespan(app: FastAPI):
 
 app = get_application(lifespan=lifespan)
 
-# With --preload the workers are forked after this line. A garbage collection writes to every object it tracks, which
-# would give each worker its own copy of all that was loaded so far: https://docs.python.org/3/library/gc.html#gc.freeze
-gc.collect()
-gc.freeze()
 
+def share_memory_with_workers():
+    """Call before gunicorn's master forks. A garbage collection writes to every object it tracks, which would give each
+    worker its own copy of all that was loaded so far: https://docs.python.org/3/library/gc.html#gc.freeze"""
+    gc.unfreeze()
+    gc.collect()
+    gc.freeze()
+
+
+def reload_inventories():
+    """In gunicorn's master, before it replaces the workers (see docker/gunicorn.conf.py). Never raises: that would
+    stop the whole server, while workers with the previous inventories can still serve."""
+    global _preloaded_inventories
+    try:
+        _preloaded_inventories = load_handed_over_inventories() or _preloaded_inventories
+        share_memory_with_workers()
+    except Exception:
+        log.exception("Failed to load the refreshed inventories; keeping the previous ones.")
+
+
+share_memory_with_workers()

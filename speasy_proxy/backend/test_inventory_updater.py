@@ -1,11 +1,15 @@
+import os
 import pytest
+import signal
 import threading
 from datetime import UTC, datetime, timedelta
 
-from speasy.core.inventory.indexes import SpeasyIndex
+from speasy.core.dataprovider import DataProvider, ParameterRangeCheck
+from speasy.core.inventory.indexes import ParameterIndex, SpeasyIndex, make_inventory_node
+from speasy.core.requests_scheduling.request_dispatch import PROVIDERS
 from speasy.inventories import tree
 from speasy_proxy.backend import inventory_updater
-from speasy_proxy.backend.inventory_updater import InventoryManager
+from speasy_proxy.backend.inventory_updater import InventoryManager, PreloadedInventories
 from speasy_proxy.backend.shared_inventory_store import SharedInventoryStore
 
 
@@ -382,7 +386,7 @@ def test_a_worker_serves_what_the_master_serialized(tmp_path, monkeypatch):
     serialized = {"inventory/ssc/json_version_1/zstd": b"from the master"}
     mgr = InventoryManager(shared_store=SharedInventoryStore(str(tmp_path / "s")))
     monkeypatch.setattr(mgr, "_build_all_inventories", lambda: pytest.fail("serialized again"))
-    mgr.build_inventories(serialized)
+    mgr.build_inventories(PreloadedInventories(serialized, {}))
     assert mgr.get_inventory("ssc", "json", zstd=True) == b"from the master"
     assert mgr._inventories is not serialized  # a worker adds rare variants to its own dict
 
@@ -396,5 +400,132 @@ def test_serializing_in_the_master_opens_no_shared_store(monkeypatch):
         opened.append(path)
         return SharedInventoryStore(path)
     monkeypatch.setattr(inventory_updater, "SharedInventoryStore", store)
-    assert "inventory/all/json_version_1/zstd" in inventory_updater.serialize_inventories()
+    assert "inventory/all/json_version_1/zstd" in inventory_updater.preload_inventories().serialized
     assert opened == [None]
+
+
+class _GrowingProvider(DataProvider):
+    """One product, whose data gets a later end date with each refresh."""
+    NAME = "growing"
+    stop_date = "2026-12-01"
+
+    def build_inventory(self, root):
+        make_inventory_node(root, ParameterIndex, "b", "growing", "b", start_date="2020-01-01",
+                            stop_date=self.stop_date)
+        return root
+
+    def parameter_range(self, parameter_id):
+        return self._parameter_range(parameter_id)
+
+    @ParameterRangeCheck()
+    def get_data(self, product, start_time, stop_time, **kwargs):
+        return "data"
+
+
+@pytest.fixture
+def growing_provider(monkeypatch):
+    provider = _GrowingProvider(inventory_disable_proxy=True)
+    monkeypatch.setitem(PROVIDERS, "growing", provider)
+    monkeypatch.setattr(inventory_updater, "update_hapi_dumps", lambda: None)
+    monkeypatch.setattr(inventory_updater.spz, "update_inventories", provider.update_inventory)
+    tree.__dict__.pop("build_date", None)
+    yield provider
+    tree.__dict__.pop("growing", None)
+    tree.__dict__.pop("build_date", None)
+
+
+@pytest.fixture
+def hangups(monkeypatch):
+    """This process stands for a worker of the master 4242; the signals it sends are recorded."""
+    sent = []
+    monkeypatch.setattr(inventory_updater, "gunicorn_master_pid", 4242)
+    monkeypatch.setattr(inventory_updater.os, "getppid", lambda: 4242)
+    monkeypatch.setattr(inventory_updater.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    return sent
+
+
+def _refreshing_worker(path):
+    mgr = InventoryManager(update_interval_seconds=0, shared_store=SharedInventoryStore(path))
+    mgr._retry_backoff = 0
+    return mgr
+
+
+def _refresh_in_another_process(path, provider, stop_date):
+    pid = os.fork()
+    if pid == 0:
+        status = 1
+        try:
+            provider.stop_date = stop_date
+            _refreshing_worker(path)._tick()
+            status = 0
+        finally:
+            os._exit(status)
+    assert os.waitpid(pid, 0)[1] == 0
+
+
+def test_the_master_gets_what_a_worker_refreshed(tmp_path, growing_provider, hangups):
+    """Workers used to serve the refreshed inventory, but check data requests against the one they started with:
+    no data for the new dates it lists."""
+    path = str(tmp_path / "s")
+    before = inventory_updater.preload_inventories()
+    assert growing_provider.get_data("b", "2026-12-20", "2026-12-21") is None
+
+    _refresh_in_another_process(path, growing_provider, "2026-12-23")
+    after = inventory_updater.load_handed_over_inventories(SharedInventoryStore(path))
+
+    assert growing_provider.get_data("b", "2026-12-20", "2026-12-21") == "data"
+    assert after.serialized["inventory/all/json_version_2/zstd"] != before.serialized["inventory/all/json_version_2/zstd"]
+
+
+def test_providers_without_an_inventory_are_not_handed_over(tmp_path, growing_provider, hangups, monkeypatch):
+    """speasy's virtual products are Python functions of this process: a node in the tree, no flat inventory."""
+    monkeypatch.setitem(PROVIDERS, "virtual", object())
+    monkeypatch.setitem(tree.__dict__, "virtual", virtual := SpeasyIndex("virtual", "virtual", "virtual"))
+    path = str(tmp_path / "s")
+    _refreshing_worker(path)._tick()
+    assert inventory_updater.load_handed_over_inventories(SharedInventoryStore(path)) is not None
+    assert tree.__dict__["virtual"] is virtual
+
+
+def test_a_new_worker_does_not_load_again_what_the_master_has(tmp_path, growing_provider, hangups):
+    path = str(tmp_path / "s")
+    _refreshing_worker(path)._tick()
+    preloaded = inventory_updater.load_handed_over_inventories(SharedInventoryStore(path))
+    worker = InventoryManager(shared_store=SharedInventoryStore(path))
+    worker.build_inventories(preloaded)
+    assert all(worker._inventories[k] is v for k, v in preloaded.serialized.items())
+
+
+def test_a_refresh_asks_the_master_to_replace_the_workers(tmp_path, growing_provider, hangups):
+    _refreshing_worker(str(tmp_path / "s"))._tick()
+    assert hangups == [(4242, signal.SIGHUP)]
+
+
+def test_a_failed_refresh_leaves_the_workers_alone(tmp_path, growing_provider, hangups, monkeypatch):
+    monkeypatch.setattr(inventory_updater.spz, "update_inventories", lambda: 1 / 0)
+    _refreshing_worker(str(tmp_path / "s"))._tick()
+    assert hangups == []
+
+
+@pytest.mark.parametrize("master, parent", [(None, 4242), (4242, 1)])
+def test_no_signal_without_our_gunicorn_master(tmp_path, growing_provider, hangups, monkeypatch, master, parent):
+    """Under plain uvicorn, or when the master is gone, the parent is some other program: SIGHUP would kill it."""
+    monkeypatch.setattr(inventory_updater, "gunicorn_master_pid", master)
+    monkeypatch.setattr(inventory_updater.os, "getppid", lambda: parent)
+    _refreshing_worker(str(tmp_path / "s"))._tick()
+    assert hangups == []
+
+
+def test_nothing_handed_over(tmp_path):
+    assert inventory_updater.load_handed_over_inventories(SharedInventoryStore(str(tmp_path / "s"))) is None
+
+
+def test_the_build_date_of_all_follows_refreshes(tmp_path, growing_provider):
+    """Otherwise a client asking whether its copy of the whole inventory is current is told so forever."""
+    mgr = _refreshing_worker(str(tmp_path / "s"))
+    mgr._tick()
+    first = mgr.build_date("all")
+    growing_provider.stop_date = "2026-12-23"
+    mgr._tick()
+    assert mgr.build_date("all") == mgr.build_date("growing")
+    assert mgr.build_date("all") > first

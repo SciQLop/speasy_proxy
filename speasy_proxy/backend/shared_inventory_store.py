@@ -24,6 +24,7 @@ _BUILD_DATES = "inventory/build_dates"
 _LAST_REFRESH = "inventory/last_refresh"
 _LAST_ATTEMPT = "inventory/last_attempt"
 _LEASE = "inventory/lease"
+_HANDOVER = "inventory/handover"
 _LAST_SCRUB = "cache_scrub/last"
 
 
@@ -126,6 +127,25 @@ class SharedInventoryStore:
         except Exception:
             log.exception("Failed to publish shared inventory.")
             return None
+
+    def hand_over(self, inventories) -> bool:
+        """Leave a refresh's result for gunicorn's master (see inventory_updater.load_handed_over_inventories)."""
+        if not self.enabled:
+            return False
+        try:
+            return bool(self._cache.set(_HANDOVER, pickle.dumps(inventories, pickle.HIGHEST_PROTOCOL)))
+        except Exception:
+            log.exception("Failed to hand over the refreshed inventories.")
+            return False
+
+    def take_over(self):
+        """What the last refresh handed over, or None."""
+        blob = self._cache.get(_HANDOVER, None) if self.enabled else None
+        return None if blob is None else pickle.loads(blob)
+
+    def close(self) -> None:
+        if self.enabled:
+            self._cache.close()
 
     def seed_if_empty(self, payload: dict, build_dates: dict) -> Optional[int]:
         """Populate the store once at startup if empty (no network). Only the first

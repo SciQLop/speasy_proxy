@@ -1,8 +1,9 @@
 import asyncio
 import os
+import signal
 import threading
 from datetime import datetime, timedelta, UTC
-from typing import Dict, Optional
+from typing import Dict, NamedTuple, Optional
 
 import speasy as spz
 from dateutil import parser
@@ -28,6 +29,9 @@ log = logging.getLogger(__name__)
 # Served in place of speasy's own tree node, by provider (see update_inventories).
 _served_overrides: Dict[str, SpeasyIndex] = {}
 
+# Set by docker/gunicorn.conf.py, whose master replaces the workers after a refresh.
+gunicorn_master_pid: Optional[int] = None
+
 _INVENTORY_KEY = "inventory/{provider}/{fmt}"
 
 # Pickle protocols built eagerly: the one the proxy's clients actually use (speasy asks
@@ -46,6 +50,20 @@ def _default_shared_path() -> str:
 def _available_providers() -> set:
     """Providers that are both enabled in speasy and present in the loaded tree."""
     return set(PROVIDERS).intersection(tree.__dict__.keys())
+
+
+class PreloadedInventories(NamedTuple):
+    """What the master prepares and its workers share."""
+    serialized: Dict[str, bytes | str]
+    build_dates: Dict[str, str]
+    generation: int = 0
+
+
+class _Handover(NamedTuple):
+    """A refresh's result, on its way from the worker that did it to the master."""
+    nodes: Dict[str, SpeasyIndex]
+    served_overrides: Dict[str, SpeasyIndex]
+    preloaded: PreloadedInventories
 
 
 def update_inventories():
@@ -139,12 +157,11 @@ class InventoryManager:
         key = _INVENTORY_KEY.format(provider=provider, fmt=f"pickle_proto_{pickle_proto}_version_{version}")
         target[key] = pickle_data(to_dict(inventory, version=version), pickle_proto)
 
-    def _ensure_tree_build_date(self):
-        if 'build_date' not in tree.__dict__:
-            dates = [d for d in (getattr(tree.__dict__[p], "build_date", None)
-                                 for p in _available_providers()) if d]
-            if dates:
-                tree.__dict__["build_date"] = max(dates, key=parser.parse)
+    def _set_tree_build_date(self):
+        dates = [d for d in (getattr(tree.__dict__[p], "build_date", None)
+                             for p in _available_providers()) if d]
+        if dates:
+            tree.__dict__["build_date"] = max(dates, key=parser.parse)
 
     def _build_eager_inventories(self, inventory: SpeasyIndex, provider: str, target: dict):
         for version in range(1, 3):
@@ -172,7 +189,7 @@ class InventoryManager:
         """Eagerly build the common variants (JSON and pickle protocol 3, versions 1..2),
         zstd-compressed, into a fresh dict and return it. Other valid combinations
         (pickle protocols 1, 2, 4, 5) are built lazily on first request (see get_inventory)."""
-        self._ensure_tree_build_date()
+        self._set_tree_build_date()
         result: Dict[str, bytes | str] = {}
         for provider in _available_providers():
             self._build_eager_inventories(_served(provider), provider, result)
@@ -190,12 +207,15 @@ class InventoryManager:
             dates["all"] = all_build_date
         return dates
 
+    def _preload(self) -> PreloadedInventories:
+        return PreloadedInventories(self._build_all_inventories(), self._collect_build_dates())
+
     # --- startup -----------------------------------------------------------
-    def build_inventories(self, serialized: Optional[dict] = None):
-        """Start from ``serialized`` (see serialize_inventories), or serialize the already-loaded
+    def build_inventories(self, preloaded: Optional[PreloadedInventories] = None):
+        """Start from what the master prepared (see preload_inventories), or serialize the already-loaded
         speasy tree (no network), and seed/sync the shared store."""
-        self._inventories = dict(serialized) if serialized else self._build_all_inventories()
-        self._build_dates = self._collect_build_dates()
+        serialized, build_dates, generation = preloaded or self._preload()
+        self._apply_state(dict(serialized), build_dates, generation)
         # Computed once here (walking flat_inventories is too expensive per request).
         try:
             self._inventory_size = str(
@@ -341,10 +361,23 @@ class InventoryManager:
                 self._apply_state(payload, build_dates, generation)
                 self._last_update = datetime.now(UTC)
                 log.info(f"Refreshed inventory (generation {self._generation}).")
+                self._replace_workers()
             except Exception:
                 log.exception("Inventory refresh failed; keeping last-good inventory.")
             finally:
                 self._shared.release_lease()
+
+    def _replace_workers(self):
+        """The other workers check data requests against speasy's tree, and have their old one: have the master load the
+        new one, and fork new workers that share it. The old workers finish their requests."""
+        if gunicorn_master_pid is None or os.getppid() != gunicorn_master_pid:
+            return
+        with self._tree_lock:
+            nodes = {p: tree.__dict__[p] for p in _available_providers() if hasattr(PROVIDERS[p], "flat_inventory")}
+            handed_over = self._shared.hand_over(_Handover(
+                nodes, _served_overrides, PreloadedInventories(self._inventories, self._build_dates, self._generation)))
+        if handed_over:
+            os.kill(gunicorn_master_pid, signal.SIGHUP)
 
     async def periodic_update_loop(self):
         """Background task: periodically sync from the shared store and, when due,
@@ -357,8 +390,28 @@ class InventoryManager:
                 log.exception("Inventory tick failed.")
 
 
-def serialize_inventories() -> dict:
+def preload_inventories() -> PreloadedInventories:
     """What InventoryManager.build_inventories starts from. Called once in gunicorn's master, so that the workers share
     the result, and don't get their own copy of speasy's tree by reading all of it. The store is disabled: the master
-    must not open an sqlite connection that the workers would inherit."""
-    return InventoryManager(shared_store=SharedInventoryStore(None))._build_all_inventories()
+    must not keep an sqlite connection that the workers would inherit."""
+    return InventoryManager(shared_store=SharedInventoryStore(None))._preload()
+
+
+def load_handed_over_inventories(store: Optional[SharedInventoryStore] = None) -> Optional[PreloadedInventories]:
+    """In gunicorn's master, no network: put what a worker refreshed in this process's speasy tree. None if there is
+    nothing to load. Must run with no other thread reading the tree."""
+    store = store or SharedInventoryStore(_default_shared_path())
+    try:
+        handover = store.take_over()
+    finally:
+        store.close()
+    if handover is None:
+        return None
+    for provider, node in handover.nodes.items():
+        tree.__dict__[provider] = node
+        # Missing when it could not start here: each worker then starts it on first use, as speasy does.
+        if provider in PROVIDERS:
+            PROVIDERS[provider].flat_inventory.clear()
+            PROVIDERS[provider].flat_inventory.update(node)
+    _served_overrides.update(handover.served_overrides)
+    return handover.preloaded
