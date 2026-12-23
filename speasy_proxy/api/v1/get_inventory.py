@@ -3,7 +3,7 @@ from dateutil import parser
 from datetime import UTC
 from email.utils import formatdate
 from fastapi import Response, Request, Depends
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from .routes import router
 from fastapi import status
 from starlette.concurrency import run_in_threadpool
@@ -16,7 +16,7 @@ from speasy import list_providers
 import logging
 import uuid
 from .query_parameters import Provider, ZstdCompression, InventoryFormat, PickleProtocol
-from speasy_proxy.api.compression import compress_if_asked
+from speasy_proxy.api.compression import compress_if_asked, decompressed_size, iter_decompressed
 
 from speasy_proxy.api import pickle_data
 
@@ -31,20 +31,27 @@ def _mime_type(fmt):
     raise ValueError(f"Unknown mime type: {fmt}")
 
 
-def encode_output(inventory_mgr: InventoryManager, provider: str, fmt, pickle_proto, version, zstd_compression):
+def _decompressing_response(packed: bytes, mime: str) -> Response:
+    # Piece by piece: an uncompressed inventory is ~50 MB, and a worker never gives that memory back.
+    return StreamingResponse(iter_decompressed(packed), media_type=mime,
+                             headers={"Content-Length": str(decompressed_size(packed))})
+
+
+def _inventory_response(inventory_mgr: InventoryManager, provider: str, fmt, pickle_proto, version, zstd_compression):
+    """The response (None if there is no such inventory) and the build date of what it serves."""
     mime = _mime_type(fmt)
-    if zstd_compression:
-        # Serve the pre-compressed variant when one was built at inventory build time.
-        data, build_date = inventory_mgr.get_inventory_with_build_date(
-            provider, fmt=fmt, pickle_proto=pickle_proto, version=version, zstd=True)
-        if data is not None:
-            return data, "application/x-zstd-compressed", build_date
+    packed, build_date = inventory_mgr.get_inventory_with_build_date(
+        provider, fmt=fmt, pickle_proto=pickle_proto, version=version, zstd=True)
+    if packed is not None:
+        if zstd_compression:
+            return Response(media_type="application/x-zstd-compressed", content=packed), build_date
+        return _decompressing_response(packed, mime), build_date
     data, build_date = inventory_mgr.get_inventory_with_build_date(
         provider, fmt=fmt, pickle_proto=pickle_proto, version=version)
     if data is None:
-        return None, mime, build_date
+        return None, build_date
     encoded, out_mime = compress_if_asked(data, mime, zstd_compression)
-    return encoded, out_mime, build_date
+    return Response(media_type=out_mime, content=encoded), build_date
 
 
 @router.get('/get_inventory', response_class=Response, description='Get the inventory of a provider or all providers',
@@ -75,9 +82,9 @@ async def get_inventory(request: Request, provider: Provider = "ssc",
     # and compression must never run on the event loop. build_date is read in the
     # same call as the data (not a separate call after this await) so a concurrent
     # refresh can't pair a stale body with a fresher Last-Modified, or vice versa.
-    data, mime, build_date = await run_in_threadpool(encode_output, inventory_mgr, provider, format, pickle_proto,
-                                                      version, zstd_compression)
-    if data is None:
+    response, build_date = await run_in_threadpool(_inventory_response, inventory_mgr, provider, format, pickle_proto,
+                                                   version, zstd_compression)
+    if response is None:
         log.debug(f'{request_id}, inventory not available for requested format/version')
         return JSONResponse(status_code=status.HTTP_404_NOT_FOUND,
                             content={"error": "Inventory not available",
@@ -86,14 +93,13 @@ async def get_inventory(request: Request, provider: Provider = "ssc",
     request_duration = (time.time_ns() - request_start_time) / 1000.
     log.debug(f'{request_id}, duration = {request_duration}us')
 
-    headers = {'Content-Type': mime}
     # Advertise our build date so any client can do conditional GETs
     # (If-Modified-Since -> 304 above). Best effort: an unparseable or missing
     # build date just skips the header.
     if build_date:
         try:
-            headers['Last-Modified'] = formatdate(parser.parse(build_date).timestamp(), usegmt=True)
+            response.headers['Last-Modified'] = formatdate(parser.parse(build_date).timestamp(), usegmt=True)
         except Exception:
             log.debug(f'{request_id}, could not format build date: {build_date}')
 
-    return Response(media_type=mime, content=data, headers=headers)
+    return response

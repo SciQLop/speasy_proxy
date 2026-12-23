@@ -36,8 +36,8 @@ class _BlockingManager:
     def build_date(self, provider):
         return None
 
-    def get_inventory_with_build_date(self, *args, **kwargs):
-        return self.get_inventory(*args, **kwargs), self.build_date(None)
+    def get_inventory_with_build_date(self, *args, zstd=False, **kwargs):
+        return None if zstd else self.get_inventory(*args, **kwargs), self.build_date(None)
 
 
 @pytest.mark.anyio
@@ -127,6 +127,44 @@ async def test_zstd_falls_back_to_on_demand_compression():
                                  zstd_compression=True, inventory_mgr=mgr)
     assert resp.status_code == 200
     assert pyzstd.decompress(resp.body) == b"X"
+
+
+async def _body(resp):
+    return b"".join([chunk async for chunk in resp.body_iterator])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fmt,key", [("json", "json_version_1"), ("python_dict", "pickle_proto_3_version_1")])
+async def test_uncompressed_inventory_is_the_decompressed_copy(fmt, key):
+    import pyzstd
+    raw = ("{\"é\": 1}" * 200_000).encode()
+    mgr = _manager_with({f"inventory/all/{key}/zstd": pyzstd.compress(raw)}, _BUILD_DATES)
+    resp = await m.get_inventory(request=_FakeRequest(), provider="all", format=fmt, inventory_mgr=mgr)
+    assert resp.status_code == 200
+    assert resp.headers["Content-Length"] == str(len(raw))
+    assert resp.headers["Last-Modified"] == "Wed, 01 Jan 2020 00:00:00 GMT"
+    assert await _body(resp) == raw
+
+
+@pytest.mark.anyio
+async def test_uncompressed_inventory_is_never_whole_in_memory():
+    """A worker that decompressed a few 50 MB inventories at once kept ~370 MB until it was replaced."""
+    import random
+    import tracemalloc
+    import pyzstd
+    raw = random.Random(0).randbytes(4_000_000).hex().encode()
+    mgr = _manager_with({"inventory/all/json_version_1/zstd": pyzstd.compress(raw)}, _BUILD_DATES)
+    tracemalloc.start()
+    try:
+        resp = await m.get_inventory(request=_FakeRequest(), provider="all", format="json", inventory_mgr=mgr)
+        size = 0
+        async for chunk in resp.body_iterator:
+            size += len(chunk)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert size == len(raw)
+    assert peak < len(raw) / 4
 
 
 @pytest.mark.anyio

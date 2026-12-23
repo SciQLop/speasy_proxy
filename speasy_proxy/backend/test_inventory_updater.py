@@ -218,34 +218,6 @@ def test_eager_build_keeps_only_compressed_copies():
     assert sorted(built) == sorted(f"{key}/zstd" for key in eager)
 
 
-def test_uncompressed_request_is_served_from_the_compressed_copy():
-    import pyzstd
-    _quiet_tree()
-    mgr = InventoryManager(update_interval_seconds=3600, shared_store=SharedInventoryStore(path=None))
-    mgr._inventories = mgr._build_all_inventories()
-
-    json_v2 = mgr.get_inventory("all", "json", version=2)
-    pickled = mgr.get_inventory("all", "python_dict", version=2, pickle_proto=3)
-
-    assert json_v2 == pyzstd.decompress(mgr.get_inventory("all", "json", version=2, zstd=True)).decode()
-    # Bytes, not unpickled dicts: a real inventory can hold NaN, and NaN != NaN.
-    assert pickled == pyzstd.decompress(
-        mgr.get_inventory("all", "python_dict", version=2, pickle_proto=3, zstd=True))
-
-
-def test_uncompressed_copies_are_not_kept_in_memory():
-    """Memoizing the decompressed blob would bring the memory back after the first request."""
-    _quiet_tree()
-    mgr = InventoryManager(update_interval_seconds=3600, shared_store=SharedInventoryStore(path=None))
-    mgr._inventories = mgr._build_all_inventories()
-    before = sorted(mgr._inventories)
-
-    mgr.get_inventory("all", "json", version=2)
-    mgr.get_inventory("all", "python_dict", version=1, pickle_proto=3)
-
-    assert sorted(mgr._inventories) == before
-
-
 def test_pickle_protocol_4_is_built_lazily():
     _quiet_tree()
     mgr = InventoryManager(update_interval_seconds=3600, shared_store=SharedInventoryStore(path=None))

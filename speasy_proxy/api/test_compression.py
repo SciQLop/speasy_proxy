@@ -3,7 +3,7 @@ import pytest
 import pyzstd
 from numcodecs import Blosc
 
-from speasy_proxy.api.compression import blosc_arrays
+from speasy_proxy.api.compression import blosc_arrays, decompressed_size, iter_decompressed
 
 
 def _unblosc(obj):
@@ -71,3 +71,12 @@ def test_beats_zstd_on_a_magnetometer_like_product():
     blosc_size = len(encoded["time"]["__blosc__"]) + len(encoded["field"]["__blosc__"])
 
     assert blosc_size < len(pyzstd.compress(time.view("i8").tobytes() + field.tobytes()))
+
+
+@pytest.mark.parametrize("raw", [b"", b"x", b"a" * 1_000_000, np.random.default_rng(0).bytes(300_000)])
+def test_iter_decompressed_gives_everything_in_small_chunks(raw):
+    packed = pyzstd.compress(raw)
+    chunks = list(iter_decompressed(packed, chunk_size=1000))
+    assert b"".join(chunks) == raw
+    assert decompressed_size(packed) == len(raw)
+    assert max(map(len, chunks)) <= 1000

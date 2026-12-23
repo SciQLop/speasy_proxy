@@ -14,7 +14,6 @@ from speasy.inventories import tree
 
 import logging
 from speasy_proxy.api import pickle_data
-import pyzstd
 
 from speasy_proxy.api.compression import compress_if_asked
 from .shared_inventory_store import SharedInventoryStore
@@ -182,7 +181,7 @@ class InventoryManager:
     def _compress_all(raw: dict) -> dict:
         """Keep only a zstd copy of every eagerly built blob: every gunicorn worker holds
         these, and the raw copies were ~93% of ~620 MB per worker (prod, 2026-09-23).
-        zstd requests are served as is, the rest decompress on demand (see get_inventory).
+        zstd requests are served as is, the rest is decompressed while it is sent (see api/v1/get_inventory.py).
         Best effort: a blob that fails to compress is kept raw."""
         packed = {}
         for key, data in raw.items():
@@ -259,8 +258,8 @@ class InventoryManager:
 
     def get_inventory(self, provider: str, fmt: str, version: int = 1,
                       pickle_proto: int = None, zstd: bool = False) -> Optional[bytes | str]:
-        """Return a cached inventory entry, or None if unavailable. With
-        ``zstd=True``, return the pre-compressed variant if one was built.
+        """Return a cached inventory entry, or None if unavailable. The variants built
+        eagerly only exist compressed: ask for them with ``zstd=True``.
         Reads only in-memory state — never the network or shared store. Valid
         but uncommon variants (pickle protocols 1, 2, 5) are built lazily here
         on first request and memoized."""
@@ -268,12 +267,6 @@ class InventoryManager:
         if zstd:
             return self._inventories.get(f"{key}/zstd")
         data = self._inventories.get(key)
-        if data is None and (packed := self._inventories.get(f"{key}/zstd")) is not None:
-            # Not memoized: keeping the raw copy is exactly the memory this avoids.
-            # simplify: decompresses under the caller's state lock (tens of ms for the largest
-            # blob, rare requests); move it out if uncompressed inventory traffic grows.
-            raw = pyzstd.decompress(packed)
-            return raw.decode() if fmt == "json" else raw
         if data is None:
             data = self._build_lazy(provider, fmt, version, pickle_proto, key)
         return data

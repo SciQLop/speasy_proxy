@@ -1,3 +1,5 @@
+from typing import Iterator
+
 import numpy as np
 import pyzstd
 from numcodecs import Blosc
@@ -18,6 +20,20 @@ def compress_if_asked(data: bytes | str, mime: str, zstd_compression: bool = Fal
             data = data.encode()
         return pyzstd.compress(data), "application/x-zstd-compressed"
     return data, mime
+
+
+def decompressed_size(packed: bytes) -> int:
+    return pyzstd.get_frame_info(packed).decompressed_size
+
+
+def iter_decompressed(packed: bytes, chunk_size: int = 1 << 18) -> Iterator[bytes]:
+    """Decompress in chunks of at most ``chunk_size`` bytes, whatever the compression ratio."""
+    decompressor = pyzstd.ZstdDecompressor()
+    packed = memoryview(packed)
+    for start in range(0, len(packed), chunk_size):
+        yield decompressor.decompress(packed[start:start + chunk_size], chunk_size)
+        while not (decompressor.needs_input or decompressor.eof):
+            yield decompressor.decompress(b"", chunk_size)
 
 
 def _blosc_array(value):
