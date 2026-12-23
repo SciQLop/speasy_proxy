@@ -7,6 +7,7 @@ from typing import Dict, NamedTuple, Optional
 
 import speasy as spz
 from dateutil import parser
+from speasy.core.cache._request_locker import evict_pending_requests
 from speasy.core.inventory.indexes import to_json, to_dict, SpeasyIndex
 from speasy.core.requests_scheduling.request_dispatch import PROVIDERS
 from speasy.inventories import tree
@@ -70,6 +71,13 @@ def update_inventories():
     """speasy's inventories, then the HAPI servers' products from their nightly dumps."""
     spz.update_inventories()
     update_hapi_dumps()
+
+
+def load_inventories_at_startup():
+    """A server that was killed leaves its locks in the cache, and this one would wait for them to time out. No other
+    server uses this cache: nobody else holds a lock before the workers start."""
+    evict_pending_requests()
+    update_inventories()
 
 
 def update_hapi_dumps():

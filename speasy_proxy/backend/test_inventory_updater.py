@@ -529,3 +529,16 @@ def test_the_build_date_of_all_follows_refreshes(tmp_path, growing_provider):
     mgr._tick()
     assert mgr.build_date("all") == mgr.build_date("growing")
     assert mgr.build_date("all") > first
+
+
+def test_starting_drops_the_locks_of_a_killed_server(growing_provider, monkeypatch):
+    """The first server started by a deployment is killed while it builds the CDAWeb inventory: the next one waited
+    10 minutes for its lock before it answered anything."""
+    from speasy.core.cache import _cache
+    from speasy.core.cache._request_locker import PENDING_REQUEST_TAG
+    _cache.set("request_locker::left-by-a-killed-server", "lock", tag=PENDING_REQUEST_TAG)
+    seen = []
+    monkeypatch.setattr(inventory_updater.spz, "update_inventories",
+                        lambda: seen.append("request_locker::left-by-a-killed-server" in _cache))
+    inventory_updater.load_inventories_at_startup()
+    assert seen == [False]

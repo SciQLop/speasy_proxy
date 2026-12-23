@@ -16,8 +16,8 @@ from .api.v1 import api_router as v1_api_router
 from .frontend import frontend_router
 from .frontend.home import CROSS_ORIGIN_ISOLATION
 import logging
-from .backend.inventory_updater import InventoryManager, load_handed_over_inventories, preload_inventories, \
-    update_inventories
+from .backend.inventory_updater import InventoryManager, load_handed_over_inventories, load_inventories_at_startup, \
+    preload_inventories
 from .backend.cache_scrubber import periodic_scrub_loop, scrub_state_path
 from .backend.shared_inventory_store import SharedInventoryStore
 from .backend.request_logging import RequestLoggingMiddleware
@@ -29,7 +29,7 @@ import speasy as spz
 log = logging.getLogger(__name__)
 
 log.info("Updating inventories at import time (runs once with --preload)...")
-update_inventories()
+load_inventories_at_startup()
 _preloaded_inventories = preload_inventories()
 log.info("Inventories updated.")
 
