@@ -32,7 +32,7 @@ Build system: **hatchling** (pyproject.toml), managed with **uv**. Version bumps
 ### Application Entry Point
 `speasy_proxy/__init__.py` — Creates the FastAPI app via `get_application()`. The app object `app` is the ASGI entry point (e.g., `speasy_proxy:app`).
 
-**Inventory fetch runs at import time** (`spz.update_inventories()` at module level), not in `lifespan`. This is deliberate: production runs gunicorn with `--preload`, so the master process imports the module once (one network fetch), then forks workers that inherit the populated in-memory speasy `tree`. The `lifespan` only calls `mgr.build_inventories()`, which serializes from that in-memory tree with **no network**, then starts the periodic refresh task.
+**Inventory fetch runs at import time** (`spz.update_inventories()` at module level), not in `lifespan`. This is deliberate: production runs gunicorn with `--preload`, so the master process imports the module once (one network fetch), then forks workers that inherit the populated in-memory speasy `tree`. The master also serializes the inventories once (`serialize_inventories()`) and calls `gc.freeze()`, so that the workers share that memory: each one reading the whole tree, or garbage-collecting it, would get its own copy (~600 MB per worker, ~80 MB now). The `lifespan` only calls `mgr.build_inventories(...)` with that result, **no network**, then starts the periodic refresh task. A worker that refreshes the inventory still ends up with its own copy.
 
 ### Layers
 

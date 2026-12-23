@@ -191,10 +191,10 @@ class InventoryManager:
         return dates
 
     # --- startup -----------------------------------------------------------
-    def build_inventories(self):
-        """Build serialized inventories from the already-loaded speasy tree (no
-        network) and seed/sync the shared store."""
-        self._inventories = self._build_all_inventories()
+    def build_inventories(self, serialized: Optional[dict] = None):
+        """Start from ``serialized`` (see serialize_inventories), or serialize the already-loaded
+        speasy tree (no network), and seed/sync the shared store."""
+        self._inventories = dict(serialized) if serialized else self._build_all_inventories()
         self._build_dates = self._collect_build_dates()
         # Computed once here (walking flat_inventories is too expensive per request).
         try:
@@ -355,3 +355,10 @@ class InventoryManager:
                 await asyncio.to_thread(self._tick)
             except Exception:
                 log.exception("Inventory tick failed.")
+
+
+def serialize_inventories() -> dict:
+    """What InventoryManager.build_inventories starts from. Called once in gunicorn's master, so that the workers share
+    the result, and don't get their own copy of speasy's tree by reading all of it. The store is disabled: the master
+    must not open an sqlite connection that the workers would inherit."""
+    return InventoryManager(shared_store=SharedInventoryStore(None))._build_all_inventories()

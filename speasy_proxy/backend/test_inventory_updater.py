@@ -374,3 +374,27 @@ def test_hapi_refresh_hands_the_served_hapi_tree_back_as_previous(monkeypatch):
                         lambda servers, previous=None: seen.setdefault("previous", previous))
     inventory_updater.update_hapi_dumps()
     assert seen["previous"] is served
+
+
+def test_a_worker_serves_what_the_master_serialized(tmp_path, monkeypatch):
+    """gunicorn --preload: the master serializes once, before the fork. A worker that did it again would touch the
+    whole tree, and end up with its own copy of it."""
+    serialized = {"inventory/ssc/json_version_1/zstd": b"from the master"}
+    mgr = InventoryManager(shared_store=SharedInventoryStore(str(tmp_path / "s")))
+    monkeypatch.setattr(mgr, "_build_all_inventories", lambda: pytest.fail("serialized again"))
+    mgr.build_inventories(serialized)
+    assert mgr.get_inventory("ssc", "json", zstd=True) == b"from the master"
+    assert mgr._inventories is not serialized  # a worker adds rare variants to its own dict
+
+
+def test_serializing_in_the_master_opens_no_shared_store(monkeypatch):
+    """Its sqlite connection must not cross the fork."""
+    _quiet_tree()
+    opened = []
+
+    def store(path):
+        opened.append(path)
+        return SharedInventoryStore(path)
+    monkeypatch.setattr(inventory_updater, "SharedInventoryStore", store)
+    assert "inventory/all/json_version_1/zstd" in inventory_updater.serialize_inventories()
+    assert opened == [None]
